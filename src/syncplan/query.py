@@ -1,14 +1,18 @@
 """Request validation and result assembly.
 
-Validation is kept shallow on purpose: the caller is the planning entry point,
-the target table already types the request, and a deep check would duplicate the
-work.
+Validation is strict: a request must be a mapping with exactly the three
+documented fields, a known target, an integer score floor inside the score
+range and an integer limit inside the accepted limit range.  Booleans are not
+counted as integers, so ``True`` cannot stand in for ``1``.  A rejected
+request never touches the index, the store or the counters.
 
-Assembly walks the item table, orders the result best first and trims it to the
-limit before the score floor is applied, so a floor never has to look at more
-entries than the caller asked for.
+Assembly walks the target's file, which is kept best first, applies the score
+floor and stops at the limit.  The result is copied on the way out so no caller
+can mutate a stored answer.
 
-One unit is charged per item examined.
+Accounting: one unit per assembled answer plus one unit per assembled hit.  A
+cached answer examines no items and is free, so repeating a request adds
+nothing to the count.
 """
 
 from __future__ import annotations
@@ -26,10 +30,20 @@ def validate(spec):
     """Return ``(ok, reason)`` for a request."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    if "track" not in spec or "min_score" not in spec or "limit" not in spec:
+    if set(spec) != set(_FIELDS):
         return False, "bad_keys"
-    if spec["track"] not in index_mod.TRACK_BY_NAME:
+    if not isinstance(spec["track"], str) or spec["track"] not in index_mod.TRACK_BY_NAME:
         return False, "bad_target"
+    floor = spec["min_score"]
+    if isinstance(floor, bool) or not isinstance(floor, int):
+        return False, "bad_floor"
+    if floor < 0 or floor > SCORE_MAX:
+        return False, "bad_floor"
+    limit = spec["limit"]
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return False, "bad_limit"
+    if limit < 1 or limit > LIMIT_MAX:
+        return False, "bad_limit"
     return True, ""
 
 
@@ -37,14 +51,22 @@ def _hit(record, name, score):
     return {
         "id": record["cue"],
         "track": name,
-        "quality": round(float(score), 3),
+        "quality": score,
         "chars": record["chars"],
     }
 
 
 def run(index, cache, spec, meter=None):
-    """Assemble the hits for one request."""
+    """Assemble the hits for one request.
+
+    An invalid request yields an empty list; callers that must tell the two
+    apart check :func:`validate` first, as :func:`syncplan.pipeline.plan` does.
+    """
     meter = meter if meter is not None else Meter()
+    ok, _reason = validate(spec)
+    if not ok:
+        return []
+
     name = spec["track"]
     limit = spec["limit"]
     floor = spec["min_score"]
@@ -52,11 +74,20 @@ def run(index, cache, spec, meter=None):
 
     hits = cache.get(spec)
     if hits is None:
-        hits = []
-        for record in index["records"]:
-            meter.charge(1)
-            hits.append(_hit(record, name, index_mod.score_of(record, tgt)))
+        meter.charge(1)
+        records = index["records"]
+        assembled = []
+        for position in index["postings"][name]:
+            record = records[position]
+            score = index_mod.score_of(record, tgt)
+            if score < floor:
+                break
+            assembled.append(_hit(record, name, score))
+            if len(assembled) >= limit:
+                break
+        hits = assembled
+        meter.charge(len(hits))
         cache.put(spec, hits)
-    hits.sort(key=lambda hit: -hit["quality"])
-    del hits[limit:]
-    return [hit for hit in hits if hit["quality"] >= floor]
+
+    trimmed = hits[:limit]
+    return [dict(hit) for hit in trimmed]

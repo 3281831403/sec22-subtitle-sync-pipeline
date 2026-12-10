@@ -1,23 +1,22 @@
 """Bounded store for assembled request results.
 
-The key of an entry is the two things that decide how long a result list may be.
-When the store is full one resident is dropped so a burst of distinct requests
-cannot grow it without bound; picking the victim at random keeps admission
-unbiased when the popularity of requests shifts.
+The key of an entry is the three things that decide the answer: target, score
+floor and limit.  When the store is full the least recently admitted resident
+is dropped, so a burst of distinct requests cannot grow it without bound and
+the victim choice is the same on every replay of the same request sequence.
 
-Values are handed back exactly as they were stored.
+The resident count never exceeds the capacity, including a capacity of zero.
+Values are handed back as stored; callers copy before returning them onward.
 """
 
 from __future__ import annotations
-
-import random
 
 
 class Cache:
     """A small key/value store with a bounded resident count."""
 
     def __init__(self, capacity=8):
-        self.capacity = int(capacity)
+        self.capacity = max(0, int(capacity))
         self._data = {}
         self.hits = 0
         self.misses = 0
@@ -35,10 +34,14 @@ class Cache:
         return None
 
     def put(self, spec, value):
+        if self.capacity <= 0:
+            return
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data)
-            self._data.pop(random.choice(victims))
+        if key in self._data:
+            self._data[key] = value
+            return
+        while len(self._data) >= self.capacity:
+            self._data.pop(next(iter(self._data)))
         self._data[key] = value
 
     def stats(self):

@@ -7,6 +7,11 @@ summary.
 The intake is fed one line at a time so a very large batch never has to be
 materialised twice, which keeps peak memory flat when the collector replays a
 busy hour.
+
+The state owns two meters.  The build meter is finished when ``build`` returns;
+the request meter only counts the work ``plan`` does afterwards.  Accepted and
+rejected lines are counted from what intake actually kept and dropped, so the
+file and the ledger can never disagree.
 """
 
 from __future__ import annotations
@@ -26,7 +31,9 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     meter = meter if meter is not None else Meter()
     records = []
     reasons = {}
+    total = 0
     for line in lines:
+        total += 1
         kept, dropped = ingest_mod.parse_lines([line], meter=meter)
         records.extend(kept)
         for code, count in dropped.items():
@@ -41,8 +48,8 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": total - len(records),
             "reject_reasons": reasons,
             "requests": 0,
             "emitted": 0,
@@ -52,7 +59,12 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 def plan(state, spec):
     """Answer one request; ``{"ok": bool, "hits": [...]}``."""
-    hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
+    ok, _reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "hits": []}
+    hits = query_mod.run(
+        state["index"], state["cache"], spec, meter=state["meter"]
+    )
     state["stats"]["requests"] += 1
     state["stats"]["emitted"] += len(hits)
     return {"ok": True, "hits": hits}
