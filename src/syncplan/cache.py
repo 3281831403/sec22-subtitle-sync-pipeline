@@ -1,16 +1,18 @@
 """Bounded store for assembled request results.
 
-The key of an entry is the two things that decide how long a result list may be.
-When the store is full one resident is dropped so a burst of distinct requests
-cannot grow it without bound; picking the victim at random keeps admission
-unbiased when the popularity of requests shifts.
+The key of an entry is the tuple that decides the answer: target track, score
+floor and result limit.  The resident count is always at most ``capacity``
+(and a capacity of zero stores nothing): inserting past the bound evicts the
+least recently used resident.  Access order is maintained so repeated
+questions are served from the store and cost no indexing work.
 
-Values are handed back exactly as they were stored.
+Values are handed back exactly as they were stored; callers must not mutate
+the returned lists.
 """
 
 from __future__ import annotations
 
-import random
+from collections import OrderedDict
 
 
 class Cache:
@@ -18,7 +20,7 @@ class Cache:
 
     def __init__(self, capacity=8):
         self.capacity = int(capacity)
-        self._data = {}
+        self._data = OrderedDict()
         self.hits = 0
         self.misses = 0
 
@@ -30,16 +32,22 @@ class Cache:
         key = self.key_of(spec)
         if key in self._data:
             self.hits += 1
+            self._data.move_to_end(key)
             return self._data[key]
         self.misses += 1
         return None
 
     def put(self, spec, value):
+        if self.capacity <= 0:
+            return
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data)
-            self._data.pop(random.choice(victims))
+        if key in self._data:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            return
         self._data[key] = value
+        while len(self._data) > self.capacity:
+            self._data.popitem(last=False)
 
     def stats(self):
         return {"hits": self.hits, "misses": self.misses, "size": len(self._data)}

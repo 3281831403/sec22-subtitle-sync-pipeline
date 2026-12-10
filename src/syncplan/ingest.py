@@ -1,42 +1,57 @@
 """Intake for raw manifest lines.
 
-The collector that hands these lines over already drops most of the junk
-upstream, so intake stays forgiving: a line that splits into six segments is
-kept, and a number that does not parse becomes zero rather than costing the
-whole item.  Downstream stages assume the six documented segments are present.
+A manifest line is six ``|`` separated segments::
 
-Each line is charged one unit for the split plus two units for the segments, so
-a normal line costs three units.
+    cue|lang|chars|cps|offset_ms|duration_ms
+
+The gate is strict on purpose: every rule here mirrors the independent
+ground-truth reader used by the measurement script, so a line that the gate
+accepts is exactly a line the reference batch reader accepts.  Rejected lines
+never reach a record, never occupy a filing slot and never shift later ids:
+ids are assigned to accepted records in acceptance order by the wiring layer.
+
+Accounting is lean: one abstract unit per raw line examined (split plus the
+whole validation pass is one touch of the line).
 """
 
 from __future__ import annotations
 
+import re
+
 from . import Meter
 
 LANGS = ('en', 'ja', 'fr', 'de', 'es')
+_LANG_SET = frozenset(LANGS)
+
+# The cue grammar and the digit grammar are the same expressions the
+# independent reference reader uses; the trailing ``\Z`` makes the match
+# whole-string without accepting a trailing newline.
+_CUE_RE = re.compile(r"[a-z][a-z0-9_]{1,15}\Z")
+_DIGITS_RE = re.compile(r"[0-9]{1,7}\Z")
+
+# Range contracts for the numeric segments.
+CHARS_MIN, CHARS_MAX = 1, 120
+CPS_MIN, CPS_MAX = 1, 60
+OFFSET_MIN, OFFSET_MAX = 0, 600000
+MS_MIN, MS_MAX = 200, 3600000
 
 
 def clean_lang(kind):
-    """Normalise a kind spelling for display."""
-    return kind.strip()
+    """Normalise a kind spelling for storage and display."""
+    return kind.strip().lower()
 
 
 def _bump(reasons, code):
     reasons[code] = reasons.get(code, 0) + 1
 
 
-def _number(text):
-    try:
-        return int(text)
-    except ValueError:
-        return 0
-
-
 def parse_lines(lines, meter=None):
-    """Split raw lines into records.
+    """Split and validate raw lines into records.
 
-    Returns ``(records, reasons)``.  ``reasons`` maps a short code to the number
-    of lines dropped for it; ids are assigned in acceptance order starting at 0.
+    Returns ``(records, reasons)``.  ``reasons`` maps a short rejection code
+    to the number of lines dropped for it; each rejected line contributes to
+    exactly one code.  Record ids are local to this call and restart at zero;
+    the pipeline re-numbers the whole accepted stream afterwards.
     """
     meter = meter if meter is not None else Meter()
     records = []
@@ -47,17 +62,50 @@ def parse_lines(lines, meter=None):
         if len(parts) != 6:
             _bump(reasons, "bad_fields")
             continue
-        meter.charge(2)
-        cue, lang, chars_text, cps_text, offset_text, ms_text = parts
+
+        cue, lang_text, chars_text, cps_text, offset_text, ms_text = parts
+
+        if not _CUE_RE.match(cue):
+            _bump(reasons, "bad_cue")
+            continue
+
+        lang = lang_text.lower()
+        if lang not in _LANG_SET:
+            _bump(reasons, "bad_lang")
+            continue
+
+        if not (
+            _DIGITS_RE.match(chars_text)
+            and _DIGITS_RE.match(cps_text)
+            and _DIGITS_RE.match(offset_text)
+            and _DIGITS_RE.match(ms_text)
+        ):
+            _bump(reasons, "bad_number")
+            continue
+
+        chars = int(chars_text)
+        cps = int(cps_text)
+        offset = int(offset_text)
+        ms = int(ms_text)
+
+        if not (
+            CHARS_MIN <= chars <= CHARS_MAX
+            and CPS_MIN <= cps <= CPS_MAX
+            and OFFSET_MIN <= offset <= OFFSET_MAX
+            and MS_MIN <= ms <= MS_MAX
+        ):
+            _bump(reasons, "bad_range")
+            continue
+
         records.append(
             {
                 "id": len(records),
                 "cue": cue,
-                "lang": clean_lang(lang),
-                "chars": _number(chars_text),
-                "cps": _number(cps_text),
-                "offset": _number(offset_text),
-                "ms": _number(ms_text),
+                "lang": lang,
+                "chars": chars,
+                "cps": cps,
+                "offset": offset,
+                "ms": ms,
             }
         )
     return records, reasons
